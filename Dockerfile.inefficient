@@ -1,0 +1,13 @@
+FROM mcr.microsoft.com/dotnet/sdk:10.0
+WORKDIR /src
+
+# Copying all sources first invalidates restore on every source change.
+COPY . .
+RUN dotnet restore UrlShortener.csproj
+RUN dotnet publish UrlShortener.csproj -c Release --no-restore -o /app
+
+# The final image retains the SDK, sources and restored dependencies.
+WORKDIR /app
+ENV ASPNETCORE_HTTP_PORTS=8080
+EXPOSE 8080
+ENTRYPOINT ["dotnet", "UrlShortener.dll"]

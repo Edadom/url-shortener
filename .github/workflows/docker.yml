@@ -1,0 +1,54 @@
+name: Build and publish Docker image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build both variants and compare image sizes
+        run: |
+          docker build --tag url-shortener:local .
+          docker build --file Dockerfile.inefficient --tag url-shortener:inefficient .
+          docker image ls url-shortener
+
+      - name: Test Compose, link creation and redirect
+        run: |
+          docker compose up --detach --no-build
+          curl --fail --silent --show-error --retry 30 --retry-all-errors --retry-delay 2 http://localhost:8080/healthz
+          link=$(curl --fail --silent --show-error --json '{"url":"https://www.orf.at/"}' http://localhost:8080/api/links)
+          code=$(jq --exit-status --raw-output '.code' <<< "$link")
+          redirect=$(curl --silent --show-error --output /dev/null --write-out '%{http_code} %{redirect_url}' "http://localhost:8080/$code")
+          test "$redirect" = '302 https://www.orf.at/'
+
+      - name: Stop Compose
+        if: always()
+        run: |
+          docker compose logs
+          docker compose down --volumes
+
+      - name: Publish optimized image to GHCR
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker tag url-shortener:local "$image:$GITHUB_SHA"
+          docker tag url-shortener:local "$image:latest"
+          docker push "$image:$GITHUB_SHA"
+          docker push "$image:latest"
