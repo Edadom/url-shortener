@@ -2,7 +2,7 @@ name: Build and publish Docker image
 
 on:
   push:
-    branches: [main]
+    branches: [main, hue5]
   pull_request:
   workflow_dispatch:
 
@@ -15,6 +15,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      attestations: write
+      id-token: write
     steps:
       - uses: actions/checkout@v6
         with:
@@ -41,14 +43,76 @@ jobs:
           docker compose logs
           docker compose down --volumes
 
+      - name: Install .NET SDK for dependency resolution
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@e07451d2e059ed86c2870430ea286b3a9e0bf241
+        with:
+          version: v0.76.2
+
+      - name: Scan backend NuGet dependencies
+        run: |
+          mkdir -p "$RUNNER_TEMP/nuget-scan" reports
+          dotnet restore UrlShortener.csproj --use-lock-file --lock-file-path "$RUNNER_TEMP/nuget-scan/packages.lock.json"
+          trivy fs --scanners vuln --list-all-pkgs --exit-code 0 --format json --output reports/backend-vulnerabilities.json "$RUNNER_TEMP/nuget-scan"
+          jq -e 'any(.Results[]?; .Type == "nuget" and ((.Packages // []) | length > 0))' reports/backend-vulnerabilities.json
+
+      - name: Scan the optimized container and generate its SBOM
+        run: |
+          trivy image --image-src docker --scanners vuln --exit-code 0 --format json --output reports/container-vulnerabilities.json url-shortener:local
+          trivy image --image-src docker --format spdx-json --output reports/url-shortener.spdx.json url-shortener:local
+          jq -e '(.spdxVersion | startswith("SPDX-")) and (.packages | length > 1)' reports/url-shortener.spdx.json
+
+      - name: Upload scan reports and SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-reports
+          path: reports/
+          if-no-files-found: error
+
       - name: Publish optimized image to GHCR
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        id: publish
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/hue5')
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker tag url-shortener:local "$image:$GITHUB_SHA"
-          docker tag url-shortener:local "$image:latest"
           docker push "$image:$GITHUB_SHA"
-          docker push "$image:latest"
+          digest=$(docker buildx imagetools inspect "$image:$GITHUB_SHA" --format '{{.Manifest.Digest}}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest the Trivy SBOM
+        if: steps.publish.outcome == 'success'
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.publish.outputs.image }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          sbom-path: reports/url-shortener.spdx.json
+          push-to-registry: true
+
+      - name: Verify the SBOM attestation
+        if: steps.publish.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.publish.outputs.image }}
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" --predicate-type https://spdx.dev/Document
+
+      - name: Publish the branch tag
+        if: steps.publish.outcome == 'success'
+        env:
+          IMAGE: ${{ steps.publish.outputs.image }}
+        run: |
+          tag=hue5
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            tag=latest
+          fi
+          docker tag url-shortener:local "$IMAGE:$tag"
+          docker push "$IMAGE:$tag"

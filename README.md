@@ -75,5 +75,22 @@ docker image ls url-shortener
 
 The [Docker workflow](.github/workflows/docker.yml) builds both variants
 and checks app and database health, link creation and the HTTP 302 redirect.
-Successful runs on `main` publish the optimized image to
-`ghcr.io/<owner>/<repo>` with the tags `latest` and the full commit SHA.
+Trivy scans the resolved backend NuGet dependencies and the optimized
+container image. It also generates an SPDX JSON SBOM for that image.
+Download both vulnerability reports and the SBOM from the
+`trivy-reports` artifact on the workflow run page. Vulnerability findings
+are reported without blocking publication. Scanner errors fail the run.
+
+On branch pushes and manual runs for `hue5` or `main`, the workflow
+publishes the tested image to GHCR under its full commit SHA. GitHub signs
+the SBOM for the published image digest and stores the attestation in
+GitHub and GHCR. After verification, the workflow publishes the branch
+tag `hue5` for exercise 5 or `latest` for `main`.
+
+To verify the SBOM for exercise 5 with GitHub CLI, sign in with
+`gh auth login`. If the GHCR package is private, also sign in to
+`ghcr.io` with Docker using credentials with package read access.
+
+```sh
+gh attestation verify oci://ghcr.io/edadom/url-shortener:hue5 --repo Edadom/url-shortener --predicate-type https://spdx.dev/Document
+```
